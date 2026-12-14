@@ -1,0 +1,47 @@
+log	START
+probe	start
+quiet	1
+loop	100
+newobj
+probe	gco
+set	EquipmentType	ККТ
+set	Model	500
+set	AccessPassword	
+set	UserPassword	
+set	RemoteServerAddr	10.0.2.2
+set	RemoteServerConnectionTimeout	3000
+set	Port	1
+set	ComFile	/dev/ttyMT1
+set	BaudRate	115200
+set	IPAddress	192.168.1.10
+set	IPPort	5555
+set	OfdChannel	2
+set	DisconnectIfEOT	false
+set	TimeZone	2
+set	DeviceOfdHost	gate.ofd.ru
+set	DeviceOfdPort	4000
+set	DeviceOfdChannel	5
+set	DeviceIsmHost	crpt.ofd.ru
+set	DeviceIsmPort	7000
+set	DeviceOkpHost	prod01.okp-fn.ru
+set	DeviceOkpPort	26101
+set	MarkingNumberRetries	3
+set	MarkingConnectionOpeningTime	10
+set	MarkingResponseWaitingTime	30
+set	MarkingDelayTimeBeforeReplay	5
+call	Open	o
+call	GetParameters	o
+call	GetLineLength	$dev	o
+call	GetDescription	o
+call	OpenSessionRegistrationKM	$dev
+call	RequestKM	$dev	f:/data/local/tmp/v5/req.xml	o
+call	GetProcessingKMResult	$dev	o	o
+call	ConfirmKM	$dev	s:00000000-0000-0000-0000-000000000001	i:0
+call	ProcessCheck	$dev	b:1	f:/data/local/tmp/v5/check.xml	o
+call	GetLastError	o
+call	Close	$dev
+delobj
+probe	cyc
+end
+quiet	0
+probe	after_loop

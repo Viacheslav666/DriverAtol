@@ -1,24 +1,38 @@
-// atol_jni_frame_proxy.cpp
-// Drop-in proxy for the 1C Native API add-in "ru_atol_drivers_fptr1c_v10_x" (ATOL DTO10 10.10.8.x),
-// to be shipped under the ORIGINAL file name  libru_atol_drivers_fptr1c_v10_x.so  while the original
-// ATOL library is shipped as  libru_atol_drivers_fptr1c_v10_x_orig.so  (next to it, or in lib/arm64-v8a).
+// atol_jni_frame_proxy.cpp  -  DriverAtol proxy v5 ("safe frames"), based on the field-proven proxy v3.
+// Drop-in replacement for the 1C Native API add-in "ru_atol_drivers_fptr1c_v10_x" (ATOL DTO10 10.10.8.0, arm64-v8a),
+// shipped under the ORIGINAL file name libru_atol_drivers_fptr1c_v10_x.so with the original ATOL library EMBEDDED.
+// The original keeps 100% of its functionality (incl. the DKKT / remote-server connection: RemoteServerAddr,
+// RemoteServerConnectionTimeout, libfptr_get_remote_server_info, RPCFiscalPrinter) - the proxy only forwards calls.
 //
-// Root cause it works around (see report): every libfptr_create() inside the ATOL component leaks
-// ~16 JNI local references (OSUtils::getAppInfo x7, OSUtils::listFiles x3 via isCertification/DriverPolicy),
-// 1C calls the component from a thread that never returns to Java (pool-1-thread-1), so the refs are
-// never freed; Android 7.x ART aborts at 512 ("local reference table overflow (max=512)").
+// Root cause it works around: every libfptr_create() inside ATOL 10.10.8.0 leaks ~16 JNI local references
+// (OSUtils::getAppInfo / listFiles: java.lang.Class<AppHelpers>, java.lang.String "logs"/"tables"/"cache"...).
+// 1C calls the component from a native thread that never returns to Java (pool-1-thread-1), so the refs are never
+// freed; Android 7.x ART aborts at 512 ("local reference table overflow (max=512)").
 //
-// Fix: wrap EVERY call into the component (GetClassObject/DestroyObject and all IComponentBase virtuals)
-// into JNIEnv::PushLocalFrame / PopLocalFrame(nullptr). The ATOL code never keeps local refs across calls
-// (all cached Java objects/classes are NewGlobalRef'ed: ClassLoader map, ObjectWrapper, androidContext),
-// so releasing everything created inside a call is safe.
-//
-// v3: original embedded (see load_orig). No libc++ / exceptions / RTTI. Depends only on libc, libdl, liblog.
+// v3 (kept): every call into the component (GetClassObject/DestroyObject and all IComponentBase virtuals) runs inside
+//   JNIEnv::PushLocalFrame / PopLocalFrame(nullptr). Original embedded, no libc++/exceptions/RTTI.
+// v5 (new), fixes for the "Otradny 1" crash of 11.12.2026 (v3 in production, SIGABRT inside PushLocalFrame):
+//   1) PushLocalFrame(16) on a nearly full table (top > 496) makes ART 7.x throw OutOfMemoryError("PushLocalFrame"),
+//      which itself needs free slots -> at top 511 a guaranteed SIGABRT inside PushLocalFrame; and every failed push
+//      made v3 run the ATOL call WITHOUT a frame, so ATOL's own leaks went straight into the 1C thread table.
+//      -> capacity hint is now 1 (ART 7.x only checks 512 - top >= capacity; the frame itself costs nothing), and a
+//         call is never executed unframed on a nearly full caller table.
+//   2) Headroom guard: before each outer call the proxy measures the caller thread's table (ART 7.x, SDK <= 25).
+//      If fewer than RESCUE_MIN_FREE slots are left (filled by code OUTSIDE the driver - the Otradny dump had
+//      503 java.lang.String and only 7 ATOL refs), the call runs on a dedicated JNI-attached worker thread
+//      "ATOL_FRAME_RESCUE" with its own clean table (synchronously, the caller just waits).
+//   3) Pending Java exceptions: a pending exception at entry (left by the host) or at exit (left by ATOL) is
+//      cleared, so a stale exception can no longer disable framing for all following calls.
+// Debug knobs (system properties, read at load): debug.atol.proxy.rescue=1 forces every call through the rescue
+//   thread (test mode); debug.atol.irtdump=1 (diag build only) dumps the caller table once at 256/384 used.
 #include <jni.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <sys/system_properties.h>
 #include <android/log.h>
 
 #define TAG "ATOL_FRAME_PROXY"
@@ -30,8 +44,13 @@
 #define ORIG_SONAME "libru_atol_drivers_fptr1c_v10_x_orig.so"
 #endif
 #ifndef FRAME_CAPACITY
-#define FRAME_CAPACITY 16   // hint only; ART N does not cap a frame, it only checks 512 - used >= capacity
+#define FRAME_CAPACITY 1      // hint only. ART 7.x: PushLocalFrame(n) throws OOM when 512 - top < n
 #endif
+#ifndef RESCUE_MIN_FREE
+#define RESCUE_MIN_FREE 128   // ATOL needs up to ~40 refs inside one call (Open/GetParameters); keep a wide margin
+#endif
+#define IRT_LOCAL_MAX 512
+#define PROXY_VERSION "v5-safe-frames"
 
 typedef uint16_t WCHAR_T;
 struct tVariant;   // opaque, only passed through
@@ -266,46 +285,193 @@ static bool load_orig() {
     return true;
 }
 
-// v2: the original is intentionally NOT dlclose'd. Unmapping 16 MB of ATOL code from a destructor (proxy unload or
-// process exit) while ATOL worker threads may still run would turn a clean exit into SIGSEGV. Keeping it resident
-// is what the stock setup effectively does (1C never unloads add-ins on Android).
-__attribute__((destructor)) static void proxy_fini() {
-    if (g_orig) LOGI("proxy unloading (calls=%ld frames=%ld fail=%ld), original kept resident", g_calls, g_frames, g_frame_fail);
+
+// ---------------------------------------------------------------- JNI table guard
+static int g_sdk = 0;
+static bool g_probe_ok = false;          // ART 7.x local-ref encoding verified -> headroom measurable
+static jobject g_probe_obj = nullptr;    // global ref used for the headroom probe
+static bool g_force_rescue = false, g_irtdump = false;
+static volatile long g_exc_entry = 0, g_exc_exit = 0, g_rescued = 0, g_rescue_fail = 0, g_low_events = 0;
+static volatile long g_max_used = 0;
+static __thread bool t_rescue_thread = false;
+static __thread int t_depth = 0;
+
+static int prop_int(const char* k, int def) {
+    char v[PROP_VALUE_MAX];
+    memset(v, 0, sizeof(v));
+    if (__system_property_get(k, v) > 0) return atoi(v);
+    return def;
+}
+// used slots of the current thread's local table (= index the next local ref gets); -1 if not measurable
+static long irt_used(JNIEnv* e) {
+    if (!g_probe_ok) return -1;
+    jobject r = e->NewLocalRef(g_probe_obj);
+    if (!r) return -1;
+    long i = (long)(((uintptr_t)r >> 2) & 0xffff);
+    e->DeleteLocalRef(r);
+    return i;
+}
+static void probe_init(JNIEnv* env) {
+    g_sdk = prop_int("ro.build.version.sdk", 0);
+    g_force_rescue = prop_int("debug.atol.proxy.rescue", 0) == 1;
+    g_irtdump = prop_int("debug.atol.irtdump", 0) == 1;
+    if (!env || g_probe_obj) return;
+    jstring s = env->NewStringUTF("atol-proxy-probe");
+    if (!s) { env->ExceptionClear(); return; }
+    g_probe_obj = env->NewGlobalRef(s);
+    env->DeleteLocalRef(s);
+    if (!g_probe_obj || g_sdk <= 0 || g_sdk > 25) return;   // fixed 512-slot table only on ART 5.0 .. 7.1
+    jobject a = env->NewLocalRef(g_probe_obj), b = env->NewLocalRef(g_probe_obj);
+    uintptr_t va = (uintptr_t)a, vb = (uintptr_t)b;
+    g_probe_ok = a && b && (va & 3) == 1 && (vb & 3) == 1 && ((vb >> 2) & 0xffff) == ((va >> 2) & 0xffff) + 1;
+    if (b) env->DeleteLocalRef(b);
+    if (a) env->DeleteLocalRef(a);
 }
 
-// ---- RAII local frame
-class LocalFrame {
-    JNIEnv* env_ = nullptr;
-    bool pushed_ = false;
-public:
-    LocalFrame() {
-        __sync_fetch_and_add(&g_calls, 1);
-        if (!g_vm) return;
-        if (g_vm->GetEnv((void**)&env_, JNI_VERSION_1_6) != JNI_OK || !env_) { env_ = nullptr; return; }
-        // Do not push while a Java exception is pending (keep semantics identical to the unwrapped call).
-        if (env_->ExceptionCheck()) return;
-        if (env_->PushLocalFrame(FRAME_CAPACITY) == 0) {
-            pushed_ = true;
-            long n = __sync_add_and_fetch(&g_frames, 1);
-            if (n == 1 || n % 1000 == 0)   // pilot diagnostics: proves frames are really being pushed on the device
-                LOGI("local frames pushed=%ld (calls=%ld fail=%ld)", n, g_calls, g_frame_fail);
-        }
-        else { env_->ExceptionClear(); __sync_fetch_and_add(&g_frame_fail, 1); LOGW("PushLocalFrame failed (table nearly full?)"); }
-    }
-    ~LocalFrame() { if (pushed_) env_->PopLocalFrame(nullptr); }   // PopLocalFrame is legal with a pending exception
-};
+#ifdef WITH_IRT_DUMP
+#include "irt_dump.h"
+#endif
 
-// ---- wrapper object
+// ---------------------------------------------------------------- rescue worker (clean JNI table)
+struct RJob { void (*fn)(void*); void* arg; };
+static pthread_mutex_t g_rmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_rserial = PTHREAD_MUTEX_INITIALIZER;
+static RJob* g_rjob = nullptr;
+static bool g_rdone = false;
+static int g_rstate = 0;   // 0 not started, 1 running, -1 failed
+
+static void run_framed(JNIEnv* env, void (*fn)(void*), void* arg) {
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        long n = __sync_add_and_fetch(&g_exc_entry, 1);
+        if (n <= 20 || n % 1000 == 0) LOGW("pending Java exception before ATOL call cleared (count=%ld)", n);
+    }
+    bool pushed = env->PushLocalFrame(FRAME_CAPACITY) == 0;
+    if (pushed) {
+        long n = __sync_add_and_fetch(&g_frames, 1);
+        if (n == 1 || n % 5000 == 0)
+            LOGI("local frames pushed=%ld (calls=%ld fail=%ld rescued=%ld exc=%ld/%ld max_used=%ld)", n, g_calls, g_frame_fail,
+                 g_rescued, g_exc_entry, g_exc_exit, g_max_used);
+    } else {
+        env->ExceptionClear();
+        __sync_fetch_and_add(&g_frame_fail, 1);
+        LOGW("PushLocalFrame(%d) failed on %s thread", FRAME_CAPACITY, t_rescue_thread ? "rescue" : "caller");
+    }
+    fn(arg);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        long n = __sync_add_and_fetch(&g_exc_exit, 1);
+        if (n <= 20 || n % 1000 == 0) LOGW("Java exception left pending by ATOL cleared (count=%ld)", n);
+    }
+    if (pushed) env->PopLocalFrame(nullptr);
+}
+static void* rescue_main(void*) {
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs aa;
+    aa.version = JNI_VERSION_1_6; aa.name = (char*)"ATOL_FRAME_RESCUE"; aa.group = nullptr;
+    bool ok = g_vm->AttachCurrentThreadAsDaemon(&env, &aa) == JNI_OK && env;
+    pthread_mutex_lock(&g_rmx);
+    g_rstate = ok ? 1 : -1;
+    pthread_cond_broadcast(&g_rcv);
+    if (!ok) { pthread_mutex_unlock(&g_rmx); LOGE("rescue thread: AttachCurrentThread failed"); return nullptr; }
+    t_rescue_thread = true;
+    LOGI("rescue thread started (clean JNI local table)");
+    for (;;) {
+        while (!g_rjob) pthread_cond_wait(&g_rcv, &g_rmx);
+        RJob* j = g_rjob;
+        pthread_mutex_unlock(&g_rmx);
+        run_framed(env, j->fn, j->arg);
+        pthread_mutex_lock(&g_rmx);
+        g_rjob = nullptr; g_rdone = true;
+        pthread_cond_broadcast(&g_rcv);
+    }
+    return nullptr;
+}
+static bool rescue_start() {
+    pthread_mutex_lock(&g_rmx);
+    if (g_rstate == 0) {
+        pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 4u << 20);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        if (pthread_create(&th, &at, rescue_main, nullptr) != 0) g_rstate = -1;
+        pthread_attr_destroy(&at);
+        while (g_rstate == 0) pthread_cond_wait(&g_rcv, &g_rmx);
+    }
+    bool ok = g_rstate == 1;
+    pthread_mutex_unlock(&g_rmx);
+    return ok;
+}
+static bool rescue_run(void (*fn)(void*), void* arg) {
+    if (!g_vm || !rescue_start()) return false;
+    pthread_mutex_lock(&g_rserial);
+    pthread_mutex_lock(&g_rmx);
+    RJob j = {fn, arg};
+    g_rdone = false; g_rjob = &j;
+    pthread_cond_broadcast(&g_rcv);
+    while (!g_rdone) pthread_cond_wait(&g_rcv, &g_rmx);
+    pthread_mutex_unlock(&g_rmx);
+    pthread_mutex_unlock(&g_rserial);
+    return true;
+}
+
+// ---------------------------------------------------------------- dispatcher
+static void dispatch(void (*fn)(void*), void* arg) {
+    __sync_fetch_and_add(&g_calls, 1);
+    JNIEnv* env = nullptr;
+    if (!g_vm || g_vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK || !env) { fn(arg); return; }   // no VM: pass-through
+    if (t_rescue_thread || t_depth > 0) { run_framed(env, fn, arg); return; }   // nested call (host callback re-entered us)
+    t_depth++;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        long n = __sync_add_and_fetch(&g_exc_entry, 1);
+        if (n <= 20 || n % 1000 == 0) LOGW("pending Java exception at entry cleared (count=%ld)", n);
+    }
+    long used = irt_used(env);
+    if (used > g_max_used) {
+        long prev = g_max_used; g_max_used = used;
+        if ((prev < 256 && used >= 256) || (prev < 384 && used >= 384)) {
+            LOGW("caller thread JNI local table: %ld/%d used OUTSIDE the driver (leak in the host app)", used, IRT_LOCAL_MAX);
+#ifdef WITH_IRT_DUMP
+            if (g_irtdump) irt_dump_range(env, "caller-table", 0, (size_t)used, 520);
+#endif
+        }
+    }
+    bool low = used >= 0 && IRT_LOCAL_MAX - used < RESCUE_MIN_FREE;
+    if (low || g_force_rescue) {
+        if (low) {
+            long n = __sync_add_and_fetch(&g_low_events, 1);
+            if (n <= 20 || n % 500 == 0) LOGW("caller JNI table nearly full (%ld/%d used) -> ATOL call runs on rescue thread (n=%ld)", used, IRT_LOCAL_MAX, n);
+        }
+        if (rescue_run(fn, arg)) { __sync_fetch_and_add(&g_rescued, 1); t_depth--; return; }
+        __sync_fetch_and_add(&g_rescue_fail, 1);
+        LOGE("rescue thread unavailable, running on caller thread");
+    }
+    run_framed(env, fn, arg);
+    t_depth--;
+}
+template <class F> static void tramp(void* p) { (*(F*)p)(); }
+template <class F> static void guarded(F& f) { dispatch(&tramp<F>, &f); }
+
+// The original is intentionally NOT dlclose'd (ATOL worker threads may still run; 1C never unloads add-ins on Android).
+__attribute__((destructor)) static void proxy_fini() {
+    if (g_orig) LOGI("proxy unloading (calls=%ld frames=%ld fail=%ld rescued=%ld exc=%ld/%ld max_used=%ld), original kept resident",
+                     g_calls, g_frames, g_frame_fail, g_rescued, g_exc_entry, g_exc_exit, g_max_used);
+}
+
+// ---------------------------------------------------------------- wrapper object
 class ProxyComponent : public IComponentBase {
 public:
     IComponentBase* inner;
     explicit ProxyComponent(IComponentBase* p) : inner(p) {}
     ~ProxyComponent() override {}
-#define FWD(expr) do { LocalFrame _f; return inner->expr; } while (0)
+#define FWD(expr) do { decltype(inner->expr) _r = decltype(inner->expr)(); auto _l = [&]() { _r = inner->expr; }; guarded(_l); return _r; } while (0)
+#define FWDV(expr) do { auto _l = [&]() { inner->expr; }; guarded(_l); } while (0)
     bool Init(void* d) override { FWD(Init(d)); }
     bool setMemManager(void* m) override { FWD(setMemManager(m)); }
     long GetInfo() override { FWD(GetInfo()); }
-    void Done() override { LocalFrame _f; inner->Done(); }
+    void Done() override { FWDV(Done()); }
     bool RegisterExtensionAs(WCHAR_T** n) override { FWD(RegisterExtensionAs(n)); }
     long GetNProps() override { FWD(GetNProps()); }
     long FindProp(const WCHAR_T* n) override { FWD(FindProp(n)); }
@@ -322,16 +488,21 @@ public:
     bool HasRetVal(const long a) override { FWD(HasRetVal(a)); }
     bool CallAsProc(const long m, tVariant* p, const long n) override { FWD(CallAsProc(m, p, n)); }
     bool CallAsFunc(const long m, tVariant* r, tVariant* p, const long n) override { FWD(CallAsFunc(m, r, p, n)); }
-    void SetLocale(const WCHAR_T* l) override { LocalFrame _f; inner->SetLocale(l); }
+    void SetLocale(const WCHAR_T* l) override { FWDV(SetLocale(l)); }
 #undef FWD
+#undef FWDV
 };
 
-// ---- exported 1C Native API
+// ---------------------------------------------------------------- exported 1C Native API
 extern "C" {
 __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     g_vm = vm;
     if (!load_orig()) return JNI_VERSION_1_6;
-    LOGI("JNI_OnLoad: proxy active, frame capacity=%d", FRAME_CAPACITY);
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) env = nullptr;
+    probe_init(env);
+    LOGI("JNI_OnLoad: proxy %s active, sdk=%d frame capacity=%d headroom guard=%s (min free %d) force_rescue=%d",
+         PROXY_VERSION, g_sdk, FRAME_CAPACITY, g_probe_ok ? "on" : "off", RESCUE_MIN_FREE, g_force_rescue ? 1 : 0);
     return o_JNI_OnLoad ? o_JNI_OnLoad(vm, reserved) : JNI_VERSION_1_6;
 }
 __attribute__((visibility("default"))) void JNI_OnUnload(JavaVM* vm, void* reserved) {
@@ -344,9 +515,10 @@ __attribute__((visibility("default"))) const WCHAR_T* GetClassNames() {
 __attribute__((visibility("default"))) long GetClassObject(const WCHAR_T* wsName, IComponentBase** pIntf) {
     if (!pIntf || !load_orig()) return 0;
     IComponentBase* inner = nullptr;
-    long rc;
+    long rc = 0;
     if (!g_vm) LOGW("GetClassObject before JNI_OnLoad: no JavaVM, frames disabled (pass-through)");
-    { LocalFrame f; rc = o_GetClassObject(wsName, &inner); }   // Fptr1C ctor -> setDefaultSettings -> libfptr_create (leaks)
+    auto l = [&]() { rc = o_GetClassObject(wsName, &inner); };   // Fptr1C ctor -> libfptr_create (leaks ~16 refs)
+    guarded(l);
     if (!rc || !inner) { *pIntf = nullptr; return rc; }
     *pIntf = new ProxyComponent(inner);
     return rc;
@@ -356,7 +528,7 @@ __attribute__((visibility("default"))) long DestroyObject(IComponentBase** pIntf
     ProxyComponent* p = static_cast<ProxyComponent*>(*pIntf);
     IComponentBase* inner = p->inner;
     long rc = -1;
-    if (o_DestroyObject) { LocalFrame f; rc = o_DestroyObject(&inner); }
+    if (o_DestroyObject) { auto l = [&]() { rc = o_DestroyObject(&inner); }; guarded(l); }
     delete p;
     *pIntf = nullptr;
     return rc;

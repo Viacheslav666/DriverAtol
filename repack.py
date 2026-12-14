@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Replace the Android ARM64 native library of a 1C add-in layout (MANIFEST.XML bundle zip) with the ATOL JNI-frame
-proxy v3 (which embeds the original). Everything else (entries, order, names, timestamps, attrs, STORED method) is kept.
+proxy (v3/v5, which embeds the original). Everything else (entries, order, names, timestamps, attrs, STORED method) is kept.
 Usage: repack.py <layout.bin> <proxy.so> <out.bin>
 Refuses unless the layout's ARM64 lib is byte-identical to the original embedded in the proxy."""
 import sys, zipfile, hashlib, xml.etree.ElementTree as ET
